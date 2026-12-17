@@ -20,11 +20,15 @@
 import logging
 
 import geopandas as gpd
-from shapely.geometry import LineString, Point
+from shapely.geometry import LineString
 from sqlalchemy.engine import Connection
 from sqlalchemy.sql import text
 
 log = logging.getLogger(__name__)
+
+# The CRS that the NZ regional council and coastline tables are stored in. This describes the stored NZ data only;
+# the CRS used for processing is the core's working CRS, which is taken from the catchment area.
+NZ_DATA_SRID = 2193
 
 
 class NoTideDataException(Exception):
@@ -50,19 +54,26 @@ def get_regional_council_clipped_from_db(
         A GeoDataFrame containing the regional council clipped data for the catchment area.
     """
     # Extract the catchment polygon from the GeoDataFrame
-    catchment_polygon = catchment_area["geometry"][0]
-    # Construct the query to retrieve the regional council clipped data
+    catchment_polygon = catchment_area["geometry"].iloc[0]
+    # Construct the query to retrieve the regional council clipped data.
+    # The catchment is transformed from its own CRS to the CRS of the stored data.
     command_text = """
     SELECT *
     FROM region_geometry_clipped AS rgc
-    WHERE ST_Intersects(rgc.geometry, ST_GeomFromText(:catchment_polygon, 2193));
+    WHERE ST_Intersects(
+        rgc.geometry,
+        ST_Transform(ST_GeomFromText(:catchment_polygon, :catchment_srid), :data_srid)
+    );
     """
     query = text(command_text).bindparams(
-        catchment_polygon=str(catchment_polygon)
+        catchment_polygon=catchment_polygon.wkt,
+        catchment_srid=catchment_area.crs.to_epsg(),
+        data_srid=NZ_DATA_SRID
     )
     # Execute the query and retrieve the result as a GeoDataFrame
     regions_clipped = gpd.GeoDataFrame.from_postgis(query, conn, geom_col="geometry")
-    return regions_clipped
+    # Return in the same CRS as the catchment area, so that it can be used in overlays with it
+    return regions_clipped.set_crs(NZ_DATA_SRID, allow_override=True).to_crs(catchment_area.crs)
 
 
 def get_nz_coastline_from_db(
@@ -88,21 +99,35 @@ def get_nz_coastline_from_db(
     """
     # Convert distance from kilometers to meters
     distance_m = distance_km * 1000
-    # Buffer the catchment area to create a buffered polygon
-    catchment_area_buffered = catchment_area.buffer(distance=distance_m, join_style=2)
-    catchment_area_buffered_polygon = catchment_area_buffered.iloc[0]
-    # Construct the query to retrieve the New Zealand coastline data within the buffered catchment area
+    # Buffer the catchment area to create a buffered polygon. The buffer distance is in metres, so a geographic
+    # working CRS (degrees) must be buffered in a metric CRS instead.
+    buffer_crs = catchment_area.estimate_utm_crs() if catchment_area.crs.is_geographic else catchment_area.crs
+    catchment_area_buffered = catchment_area.to_crs(buffer_crs).buffer(distance=distance_m, join_style=2)
+    catchment_area_buffered_polygon = catchment_area_buffered.to_crs(catchment_area.crs).iloc[0]
+    # Construct the query to retrieve the New Zealand coastline data within the buffered catchment area.
+    # The buffered polygon is transformed from the catchment's CRS to the CRS of the stored data.
     command_text = """
     SELECT *
     FROM nz_coastlines AS coast
-    WHERE ST_Intersects(coast.geometry, ST_GeomFromText(:catchment_area_buffered_polygon, 2193));
+    WHERE ST_Intersects(
+        coast.geometry,
+        ST_Transform(ST_GeomFromText(:catchment_area_buffered_polygon, :catchment_srid), :data_srid)
+    );
     """
     query = text(command_text).bindparams(
-        catchment_area_buffered_polygon=str(catchment_area_buffered_polygon)
+        catchment_area_buffered_polygon=catchment_area_buffered_polygon.wkt,
+        catchment_srid=catchment_area.crs.to_epsg(),
+        data_srid=NZ_DATA_SRID
     )
     # Execute the query and retrieve the result as a GeoDataFrame
     coastline = gpd.GeoDataFrame.from_postgis(query, conn, geom_col="geometry")
-    return coastline
+    # Return in the same CRS as the catchment area, so that distances to it are consistent
+    return coastline.set_crs(NZ_DATA_SRID, allow_override=True).to_crs(catchment_area.crs)
+
+
+def _on_side(coord_a: float, coord_b: float, side: float, tolerance: float) -> bool:
+    """Whether both coordinates of a segment lie on the given side of the bounding box, within the tolerance."""
+    return abs(coord_a - side) <= tolerance and abs(coord_b - side) <= tolerance
 
 
 def get_catchment_boundary_info(catchment_area: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
@@ -125,26 +150,30 @@ def get_catchment_boundary_info(catchment_area: gpd.GeoDataFrame) -> gpd.GeoData
         If the position of a catchment boundary line cannot be identified.
     """
     # Retrieve the coordinates of the exterior boundary of the catchment area
-    boundary_coords = catchment_area["geometry"].iloc[0].exterior.coords
+    boundary_coords = list(catchment_area["geometry"].iloc[0].exterior.coords)
+    # The catchment is a rectangle that is axis-aligned in the catchment's CRS, so each edge lies on one side of the
+    # bounding box. Compare with a tolerance to allow for floating point error.
+    min_x, min_y, max_x, max_y = catchment_area["geometry"].iloc[0].bounds
+    tolerance = 1e-6 * max(max_x - min_x, max_y - min_y)
     # Create an empty list to store boundary segment properties
     boundary_segments = []
     # Loop through each boundary line segment
     for i in range(len(boundary_coords) - 1):
         # Get the start and end points of the current boundary segment
         start_point, end_point = boundary_coords[i], boundary_coords[i + 1]
-        # Find the centroid of the current boundary segment
-        centroid = Point((start_point[0] + end_point[0]) / 2, (start_point[1] + end_point[1]) / 2)
-        # Determine the position of the centroid relative to the catchment area
-        if centroid.x == min(boundary_coords)[0]:
+        # Determine which side of the bounding box the segment lies on, i.e. both of its ends are on that side
+        if _on_side(start_point[0], end_point[0], min_x, tolerance):
             position = 'left'
-        elif centroid.x == max(boundary_coords)[0]:
+        elif _on_side(start_point[0], end_point[0], max_x, tolerance):
             position = 'right'
-        elif centroid.y == min(boundary_coords)[1]:
+        elif _on_side(start_point[1], end_point[1], min_y, tolerance):
             position = 'bot'
-        elif centroid.y == max(boundary_coords)[1]:
+        elif _on_side(start_point[1], end_point[1], max_y, tolerance):
             position = 'top'
         else:
-            raise ValueError("Failed to identify catchment boundary line position.")
+            raise ValueError(
+                "Failed to identify catchment boundary line position. "
+                f"The catchment area must be a rectangle aligned to the axes of its CRS ({catchment_area.crs}).")
         # Create a LineString object for the current boundary segment
         boundary_geom = LineString([start_point, end_point])
         # Add the boundary segment and its properties to the list

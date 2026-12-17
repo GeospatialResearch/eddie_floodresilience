@@ -29,7 +29,8 @@ import pandas as pd
 from sqlalchemy import text
 
 from eddie.digitaltwin import setup_environment, tables
-from eddie.digitaltwin.utils import LogLevel, get_area_of_interest, setup_logging
+from eddie.digitaltwin.utils import LogLevel, setup_logging
+from eddie.digitaltwin.working_crs import to_working_crs_rectangle
 from eddie_floodresilience import config
 from eddie_floodresilience.dynamic_boundary_conditions.tide import (sea_level_rise_data, tide_data_from_niwa,
                                                                     tide_query_location, tide_slr_combine,
@@ -273,8 +274,8 @@ def main(
         # Connect to the database
         engine = setup_environment.get_database()
         with engine.connect() as conn:
-            # Get catchment area
-            catchment_area = get_area_of_interest(selected_polygon_gdf, to_crs=2193)
+            # Get catchment area, as a rectangle in the core's working CRS
+            catchment_area = to_working_crs_rectangle(selected_polygon_gdf)
             # BG-Flood Model Directory
             bg_flood_dir = config.EnvVariable.FLOOD_MODEL_DIR
             # Remove any existing uniform boundary model inputs in the BG-Flood directory
