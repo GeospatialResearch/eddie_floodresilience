@@ -30,7 +30,9 @@ import rasterio as rio
 import xarray as xr
 
 from eddie import geoserver
+from eddie.digitaltwin import setup_environment
 from eddie_floodresilience.config import EnvVariable
+from eddie_floodresilience.db_utils import get_table_srid
 from eddie_floodresilience.package_files import package_path
 
 log = logging.getLogger(__name__)
@@ -67,7 +69,7 @@ def convert_nc_to_gtiff(nc_file_path: pathlib.Path) -> pathlib.Path:
     return pathlib.Path(os.getcwd()) / gtiff_filepath
 
 
-def create_building_layers(workspace_name: str, data_store_name: str) -> None:
+def create_building_layers(workspace_name: str, data_store_name: str, building_srid: int) -> None:
     """
     Create dynamic GeoServer layers "nz_building_outlines" and "building_flood_status" for the given workspace.
     If they already exist then do nothing.
@@ -79,6 +81,8 @@ def create_building_layers(workspace_name: str, data_store_name: str) -> None:
         The name of the workspace to create views for.
     data_store_name : str
         The name of the datastore that the building layer is being created from.
+    building_srid : int
+        The SRID of the nz_building_outlines table's geometry, used for the building_flood_status view.
 
     Raises
     ----------
@@ -103,9 +107,10 @@ def create_building_layers(workspace_name: str, data_store_name: str) -> None:
         # @formatter:on
     )
 
-    # The SQL view geometry is in NZTM (EPSG:2193), the value that was previously hard-coded in the core template.
+    # The SQL view geometry comes from nz_building_outlines, so it has that table's SRID.
+    # The core stores it in the working CRS, which varies by area, so it is not fixed.
     flood_status_xml_query = geoserver.database_layers.generate_metadata_elem(
-        flood_status_layer_name, flooded_buildings_sql_query, srid=2193
+        flood_status_layer_name, flooded_buildings_sql_query, srid=building_srid
     )
 
     geoserver.create_datastore_layer(
@@ -132,8 +137,11 @@ def create_building_database_views_if_not_exists() -> None:
     workspace_name = f"{db_name}-buildings"
     # Create workspace if it doesn't exist, so that the namespaces can be separated if multiple dbs are running
     data_store_name = geoserver.create_main_db_store(workspace_name)
+    # The view's SRID must match the nz_building_outlines table, which the core stores in the working CRS
+    with setup_environment.get_database().connect() as conn:
+        building_srid = get_table_srid(conn, "nz_building_outlines")
     # Create SQL view layers so geoserver can dynamically serve building layers based on model outputs.
-    create_building_layers(workspace_name, data_store_name)
+    create_building_layers(workspace_name, data_store_name, building_srid)
 
 
 def add_model_output_to_geoserver(model_output_path: pathlib.Path, model_id: int) -> None:

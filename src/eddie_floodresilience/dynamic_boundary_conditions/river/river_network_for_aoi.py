@@ -23,6 +23,7 @@ from typing import Dict, Tuple
 import geopandas as gpd
 import networkx as nx
 import numpy as np
+import pandas as pd
 from shapely.geometry import Point
 from sqlalchemy.engine import Connection
 
@@ -255,16 +256,21 @@ def identify_absent_edges_to_add(rec_network: nx.Graph, prepared_network_data: g
         A GeoDataFrame containing edges that are absent from the REC river network and require addition.
     """
     # Check for existing edges in the river network
-    edge_exists = prepared_network_data.apply(
-        lambda row:
-        rec_network.has_edge(row["first_node"], row["last_node"]) or
-        rec_network.has_edge(row["last_node"], row["first_node"]),
-        axis=1
+    # Built explicitly as a boolean Series, because DataFrame.apply(axis=1) returns an empty DataFrame (not a Series)
+    # when there are no rows, which breaks the row masking below.
+    edge_exists = pd.Series(
+        [
+            rec_network.has_edge(first_node, last_node) or rec_network.has_edge(last_node, first_node)
+            for first_node, last_node in zip(prepared_network_data["first_node"], prepared_network_data["last_node"])
+        ],
+        index=prepared_network_data.index,
+        dtype=bool
     )
     # Select edges that are absent in the REC river network
     absent_edges = prepared_network_data[~edge_exists].reset_index(drop=True)
-    # Filter edges that have both the largest catchment area and both nodes intersect the catchment_area
-    absent_edges_to_add = absent_edges[absent_edges["is_largest_area"]]
+    # Filter edges that have both the largest catchment area and both nodes intersect the catchment_area.
+    # Cast to bool, as an empty column can be object dtype, which pandas would treat as column labels, not a mask.
+    absent_edges_to_add = absent_edges[absent_edges["is_largest_area"].astype(bool)]
     absent_edges_to_add = absent_edges_to_add[~absent_edges_to_add["node_intersect_aoi"].isna()]
     return absent_edges_to_add.reset_index(drop=True)
 

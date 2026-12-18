@@ -22,13 +22,10 @@ import logging
 import geopandas as gpd
 from shapely.geometry import LineString
 from sqlalchemy.engine import Connection
-from sqlalchemy.sql import text
+
+from eddie_floodresilience.db_utils import query_intersecting
 
 log = logging.getLogger(__name__)
-
-# The CRS that the NZ regional council and coastline tables are stored in. This describes the stored NZ data only;
-# the CRS used for processing is the core's working CRS, which is taken from the catchment area.
-NZ_DATA_SRID = 2193
 
 
 class NoTideDataException(Exception):
@@ -53,27 +50,8 @@ def get_regional_council_clipped_from_db(
     gpd.GeoDataFrame
         A GeoDataFrame containing the regional council clipped data for the catchment area.
     """
-    # Extract the catchment polygon from the GeoDataFrame
-    catchment_polygon = catchment_area["geometry"].iloc[0]
-    # Construct the query to retrieve the regional council clipped data.
-    # The catchment is transformed from its own CRS to the CRS of the stored data.
-    command_text = """
-    SELECT *
-    FROM region_geometry_clipped AS rgc
-    WHERE ST_Intersects(
-        rgc.geometry,
-        ST_Transform(ST_GeomFromText(:catchment_polygon, :catchment_srid), :data_srid)
-    );
-    """
-    query = text(command_text).bindparams(
-        catchment_polygon=catchment_polygon.wkt,
-        catchment_srid=catchment_area.crs.to_epsg(),
-        data_srid=NZ_DATA_SRID
-    )
-    # Execute the query and retrieve the result as a GeoDataFrame
-    regions_clipped = gpd.GeoDataFrame.from_postgis(query, conn, geom_col="geometry")
-    # Return in the same CRS as the catchment area, so that it can be used in overlays with it
-    return regions_clipped.set_crs(NZ_DATA_SRID, allow_override=True).to_crs(catchment_area.crs)
+    # The table is loaded by the core in its own CRS, so query via that CRS and return in the catchment's CRS
+    return query_intersecting(conn, "region_geometry_clipped", catchment_area)
 
 
 def get_nz_coastline_from_db(
@@ -103,26 +81,13 @@ def get_nz_coastline_from_db(
     # working CRS (degrees) must be buffered in a metric CRS instead.
     buffer_crs = catchment_area.estimate_utm_crs() if catchment_area.crs.is_geographic else catchment_area.crs
     catchment_area_buffered = catchment_area.to_crs(buffer_crs).buffer(distance=distance_m, join_style=2)
-    catchment_area_buffered_polygon = catchment_area_buffered.to_crs(catchment_area.crs).iloc[0]
-    # Construct the query to retrieve the New Zealand coastline data within the buffered catchment area.
-    # The buffered polygon is transformed from the catchment's CRS to the CRS of the stored data.
-    command_text = """
-    SELECT *
-    FROM nz_coastlines AS coast
-    WHERE ST_Intersects(
-        coast.geometry,
-        ST_Transform(ST_GeomFromText(:catchment_area_buffered_polygon, :catchment_srid), :data_srid)
-    );
-    """
-    query = text(command_text).bindparams(
-        catchment_area_buffered_polygon=catchment_area_buffered_polygon.wkt,
-        catchment_srid=catchment_area.crs.to_epsg(),
-        data_srid=NZ_DATA_SRID
+    catchment_area_buffered_polygon_gdf = catchment_area_buffered.to_crs(catchment_area.crs)
+    # Retrieve the coastline in the CRS of the catchment area, so that distances to it are consistent
+    return query_intersecting(
+        conn,
+        "nz_coastlines",
+        gpd.GeoDataFrame(geometry=catchment_area_buffered_polygon_gdf.geometry, crs=catchment_area.crs)
     )
-    # Execute the query and retrieve the result as a GeoDataFrame
-    coastline = gpd.GeoDataFrame.from_postgis(query, conn, geom_col="geometry")
-    # Return in the same CRS as the catchment area, so that distances to it are consistent
-    return coastline.set_crs(NZ_DATA_SRID, allow_override=True).to_crs(catchment_area.crs)
 
 
 def _on_side(coord_a: float, coord_b: float, side: float, tolerance: float) -> bool:
