@@ -23,13 +23,15 @@ or other clients.
 import logging
 import os
 import pathlib
-from xml.sax import saxutils
+from datetime import datetime
+from textwrap import dedent
 
-from sqlalchemy.engine import Connection
+import rasterio as rio
 import xarray as xr
 
 from eddie import geoserver
-from src.eddie_floodresilience.config import EnvVariable
+from eddie_floodresilience.config import EnvVariable
+from eddie_floodresilience.package_files import package_path
 
 log = logging.getLogger(__name__)
 _xml_header = {"Content-type": "text/xml"}
@@ -49,7 +51,11 @@ def convert_nc_to_gtiff(nc_file_path: pathlib.Path) -> pathlib.Path:
     pathlib.Path
         The filepath of the new GeoTiff file.
     """
-    new_name = f"{nc_file_path.stem}.tif"
+    # Create new unique file name to avoid clobbering
+    time = datetime.now().strftime("%Y%m%d%H%M%S")
+    output_dir = nc_file_path.parent
+    new_name = f"{output_dir.name}-{time}-out.tif"
+
     log.info(f"Converting {nc_file_path.name} to {new_name}")
     temp_dir = pathlib.Path("tmp/gtiff")
     # Create temporary storage folder if it does not already exist
@@ -57,11 +63,11 @@ def convert_nc_to_gtiff(nc_file_path: pathlib.Path) -> pathlib.Path:
     gtiff_filepath = temp_dir / new_name
     # Convert the max depths to geo tiff
     with xr.open_dataset(nc_file_path, decode_coords="all") as ds:
-        ds['hmax_P0'][0].rio.to_raster(gtiff_filepath)
+        ds['hmax_P0'].isel(time=-1).rio.to_raster(gtiff_filepath)
     return pathlib.Path(os.getcwd()) / gtiff_filepath
 
 
-def create_building_layers(conn: Connection, workspace_name: str, data_store_name: str) -> None:
+def create_building_layers(workspace_name: str, data_store_name: str) -> None:
     """
     Create dynamic GeoServer layers "nz_building_outlines" and "building_flood_status" for the given workspace.
     If they already exist then do nothing.
@@ -69,8 +75,6 @@ def create_building_layers(conn: Connection, workspace_name: str, data_store_nam
 
     Parameters
     ----------
-    conn : Connection
-        The connection used to connect to the database.
     workspace_name : str
         The name of the workspace to create views for.
     data_store_name : str
@@ -82,45 +86,29 @@ def create_building_layers(conn: Connection, workspace_name: str, data_store_nam
         If geoserver responds with an error, raises it as an exception since it is unexpected.
     """
     # Simple layer that is just displaying the nz_building_outlines database table
-    geoserver.create_datastore_layer(conn, workspace_name, data_store_name, layer_name="nz_building_outlines")
+    geoserver.create_datastore_layer(workspace_name, data_store_name, layer_name="nz_building_outlines")
 
     # More complex layer that has to do dynamic sql queries against model output ID to fetch
     flood_status_layer_name = "building_flood_status"
-    flooded_buildings_sql_query = """
+    flooded_buildings_sql_query = dedent(
+        # @formatter:off - formatter impacts the %scenario% term
+        """
         SELECT *,
                is_flooded::int AS is_flooded_int
         FROM nz_building_outlines
                  LEFT OUTER JOIN building_flood_status USING (building_outline_id)
         WHERE building_outline_lifecycle ILIKE 'current'
-        AND flood_model_id=%scenario%
-    """
-    xml_escaped_sql = saxutils.escape(flooded_buildings_sql_query, entities={r"'": "&apos;", "\n": "&#xd;"})
+          AND flood_model_id = %scenario%
+        """
+        # @formatter:on
+    )
 
-    flood_status_xml_query = rf"""
-      <metadata>
-        <entry key="JDBC_VIRTUAL_TABLE">
-          <virtualTable>
-            <name>{flood_status_layer_name}</name>
-            <sql>
-                {xml_escaped_sql}
-            </sql>
-            <escapeSql>false</escapeSql>
-            <geometry>
-              <name>geometry</name>
-              <type>Polygon</type>
-              <srid>2193</srid>
-            </geometry>
-            <parameter>
-              <name>scenario</name>
-              <defaultValue>-1</defaultValue>
-              <regexpValidator>^(-)?[\d]+$</regexpValidator>
-            </parameter>
-          </virtualTable>
-        </entry>
-      </metadata>
-    """
+    # The SQL view geometry is in NZTM (EPSG:2193), the value that was previously hard-coded in the core template.
+    flood_status_xml_query = geoserver.database_layers.generate_metadata_elem(
+        flood_status_layer_name, flooded_buildings_sql_query, srid=2193
+    )
+
     geoserver.create_datastore_layer(
-        conn,
         workspace_name,
         data_store_name,
         layer_name="building_flood_status",
@@ -130,19 +118,14 @@ def create_building_layers(conn: Connection, workspace_name: str, data_store_nam
 
 def create_viridis_style_if_not_exists() -> None:
     """Create a GeoServer style for flood rasters using the viridis color scale."""
-    viridis_sld_path = pathlib.Path("src/eddie_floodresilience/flood_model/templates/viridis_raster.sld")
+    viridis_sld_path = package_path(pathlib.Path("flood_model/templates/viridis_raster.sld"))
     geoserver.add_style(viridis_sld_path, replace=True)
 
 
-def create_building_database_views_if_not_exists(conn: Connection) -> None:
+def create_building_database_views_if_not_exists() -> None:
     """
     Create a GeoServer workspace and building layers using database views if they do not currently exist.
     These only need to be created once per database.
-
-    Parameters
-    ----------
-    conn : Connection
-        The connection used to connect to the database.
     """
     log.debug("Creating building database views if they do not exist")
     db_name = EnvVariable.POSTGRES_DB
@@ -150,7 +133,7 @@ def create_building_database_views_if_not_exists(conn: Connection) -> None:
     # Create workspace if it doesn't exist, so that the namespaces can be separated if multiple dbs are running
     data_store_name = geoserver.create_main_db_store(workspace_name)
     # Create SQL view layers so geoserver can dynamically serve building layers based on model outputs.
-    create_building_layers(conn, workspace_name, data_store_name)
+    create_building_layers(workspace_name, data_store_name)
 
 
 def add_model_output_to_geoserver(model_output_path: pathlib.Path, model_id: int) -> None:
@@ -176,3 +159,27 @@ def add_model_output_to_geoserver(model_output_path: pathlib.Path, model_id: int
     # We can remove the temporary raster
     gtiff_filepath.unlink()
     create_viridis_style_if_not_exists()
+
+
+def asc_to_gtiff(asc_path: pathlib.Path, gtiff_filepath: pathlib.Path) -> None:
+    """
+    Convert an ASCII raster (CRS=2193) to a GeoTiff file.
+
+    Parameters
+    ----------
+    asc_path : pathlib.Path
+        The path to the ASCII raster.
+    gtiff_filepath : pathlib.Path
+        The path to the result GeoTiff file.
+    """
+    with rio.open(asc_path) as src:
+        # Read the first band's data into a numpy array
+        asc_data = src.read(1)
+
+        # Extract metadata profile and update driver to GTiff
+        meta = src.meta.copy()
+        meta.update(driver='GTiff', crs=rio.crs.CRS.from_epsg(2193))  # pylint: disable=c-extension-no-member
+
+        # Write data to a new GTiff
+        with rio.open(gtiff_filepath, 'w', **meta) as dst:
+            dst.write(asc_data, 1)
