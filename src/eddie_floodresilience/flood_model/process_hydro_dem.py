@@ -39,6 +39,34 @@ from eddie.digitaltwin.utils import LogLevel, setup_logging
 
 log = logging.getLogger(__name__)
 
+# newzealidar's LiDAR extents and DEMs are in NZTM
+NEWZEALIDAR_CRS = 2193
+# The buffer in metres that newzealidar applies to the catchment boundary when matching it to LiDAR and existing DEMs
+NEWZEALIDAR_BUFFER_M = 10
+
+
+def to_newzealidar_rectangle(selected_polygon_gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
+    """
+    Convert the selected polygon to the CRS newzealidar works in, as the rectangle enclosing the reprojected polygon.
+
+    A rectangle in the working CRS is rotated slightly when reprojected to NZTM, so the enclosing rectangle is larger
+    than the original polygon, and it is padded by newzealidar's own buffer. This means the DEM generated for it covers
+    the whole of the original area, with a margin that is at least that buffer everywhere.
+
+    Parameters
+    ----------
+    selected_polygon_gdf : gpd.GeoDataFrame
+        The selected polygon, in any CRS.
+
+    Returns
+    -------
+    gpd.GeoDataFrame
+        A single rectangular polygon in NZTM (EPSG:2193).
+    """
+    # The envelope is the enclosing rectangle, and a mitre join keeps the buffered result a sharp-cornered rectangle
+    rectangle = selected_polygon_gdf.to_crs(NEWZEALIDAR_CRS).envelope.buffer(NEWZEALIDAR_BUFFER_M, join_style="mitre")
+    return gpd.GeoDataFrame(geometry=rectangle.reset_index(drop=True))
+
 
 def retrieve_hydro_dem_info(
         conn: Connection,
@@ -144,7 +172,9 @@ def process_dem(selected_polygon_gdf: gpd.GeoDataFrame) -> None:
         The polygon defining the selected area to process the DEM for.
     """
     log.info("Processing LiDAR data into hydrologically conditioned DEM for area of interest.")
-    newzealidar.process.main(selected_polygon_gdf)
+    # newzealidar does not reproject a GeoDataFrame it is given, so a polygon in the working CRS would be compared
+    # with its NZTM LiDAR extent using mismatched coordinates, and find no overlap.
+    newzealidar.process.main(to_newzealidar_rectangle(selected_polygon_gdf), buffer=NEWZEALIDAR_BUFFER_M)
 
 
 def refresh_lidar_datasets() -> None:
