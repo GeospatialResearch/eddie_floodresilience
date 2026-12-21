@@ -28,7 +28,8 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.sql import text
 
 from eddie.digitaltwin.tables import check_table_exists
-from src.eddie_floodresilience.dynamic_boundary_conditions.river import river_data_from_niwa, river_network_to_from_db
+from eddie_floodresilience.db_utils import query_intersecting
+from eddie_floodresilience.dynamic_boundary_conditions.river import river_data_from_niwa, river_network_to_from_db
 
 log = logging.getLogger(__name__)
 
@@ -72,19 +73,9 @@ def get_sdc_data_from_db(conn: Connection, catchment_area: gpd.GeoDataFrame) -> 
     gpd.GeoDataFrame
         A GeoDataFrame containing sea-draining catchment data that intersects with the given catchment area.
     """
-    # Extract the geometry of the catchment area
-    catchment_polygon = catchment_area["geometry"][0]
-    # Query to retrieve sea-draining catchments that intersect with the catchment polygon
-    command_text = """
-    SELECT *
-    FROM sea_draining_catchments AS sdc
-    WHERE ST_Intersects(sdc.geometry, ST_GeomFromText(:catchment_polygon, 2193));
-    """
-    sea_drain_query = text(command_text).bindparams(
-        catchment_polygon=str(catchment_polygon)
-    )
-    # Execute the query and create a GeoDataFrame from the result
-    sdc_data = gpd.GeoDataFrame.from_postgis(sea_drain_query, conn, geom_col="geometry")
+    # Sea-draining catchments are loaded by the core in the working CRS, so query via the table's own CRS and return
+    # them in the CRS of the catchment area.
+    sdc_data = query_intersecting(conn, "sea_draining_catchments", catchment_area)
     return sdc_data
 
 

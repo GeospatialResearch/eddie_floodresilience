@@ -29,10 +29,18 @@ RUN mamba env create -f environment.yml
 
 # Make RUN commands use the new environment:
 SHELL ["conda", "run", "-n", "fredt", "/bin/bash", "-c"]
+
+# EDDIE core takes its version from git tags using setuptools-scm. In the image there is no git history to read,
+# because the .git of the lib/eddie submodule is only a pointer to the parent repository's .git directory.
+# So the version is given explicitly. Optionally pass the real one as a PEP 440 version, for example:
+#   docker compose build --build-arg EDDIE_VERSION=5.0.0rc1
+ARG EDDIE_VERSION=0.0.0+unknown
+ENV SETUPTOOLS_SCM_PRETEND_VERSION_FOR_EDDIE=${EDDIE_VERSION}
+
 COPY lib/ lib
-RUN pip install lib/eddie
 
 RUN <<EOF
+    pip install lib/eddie
     # Export conda environment
     echo "Check GeoFabrics is installed to test environment"
     python -c "import geofabrics"
@@ -49,7 +57,7 @@ RUN <<EOF
     /venv/bin/conda-unpack
 EOF
 
-FROM lparkinson/bg_flood:v0.9 AS runtime
+FROM lparkinson/bg_flood:v1.0 AS runtime
 # BG_Flood stage for running the digital twin. Reduces image size significantly if we use a multi-stage build
 WORKDIR /app
 
@@ -60,13 +68,22 @@ ADD --chmod=555 https://github.com/gruntwork-io/health-checker/releases/download
  /usr/local/bin/health-checker
 
 RUN <<EOF
+    set -ex
     # Install dependencies
     apt-get update
     apt-get install -y --no-install-recommends \
       acl \
+      build-essential \
       ca-certificates \
       curl \
-      gettext-base
+      gettext-base \
+      libnetcdf-dev \
+      libnuma-dev \
+      wget
+
+    # Install Julia for running wflow
+    curl -fsSL https://julialang-s3.julialang.org/bin/linux/x64/1.12/julia-1.12.6-linux-x86_64.tar.gz | tar -xz -C /opt/
+
     # Cleanup image and remove junk
     rm -fr /var/lib/apt/lists/*
     # Remove unused packages. Keep curl for health checking in docker-compose
@@ -89,8 +106,26 @@ RUN <<EOF
     done
 EOF
 
+ENV PATH="/opt/julia-1.12.6/bin:$PATH"
+ENV JULIA_DEPOT_PATH="/opt/julia"
+
+# Install Julia package Wflow
+RUN julia -e 'using Pkg; Pkg.update(); Pkg.add(name="Wflow", version="1.0.4")'
+
 # Copy python virtual environment from build layer
-COPY --chown=root:root --chmod=555 --from=build /venv /venv
+COPY --chown=root:root --chmod=655 --from=build /venv /venv
+
+# Install this plugin so the core finds it through its "eddie.plugins" entry point.
+# Here, not in the build stage, so a code change doesn't repack the whole environment.
+COPY pyproject.toml README.md LICENSE ./
+COPY src/eddie_floodresilience src/eddie_floodresilience/
+RUN <<EOF
+  set -ex
+  source /venv/bin/activate
+  pip install --no-deps --no-cache-dir .
+  # download whitebox binaries
+  python -c "from whitebox.whitebox_tools import WhiteboxTools; wbt = WhiteboxTools()"
+EOF
 
 # Copy source files and essential runtime files
 COPY --chown=root:root --chmod=444 selected_polygon.geojson .

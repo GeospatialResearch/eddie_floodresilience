@@ -38,12 +38,12 @@ import xarray as xr
 
 from eddie.digitaltwin import setup_environment
 from eddie.digitaltwin.tables import check_table_exists, create_table
-from eddie.digitaltwin.utils import LogLevel, get_catchment_area, setup_logging
-from src.eddie_floodresilience import config
-from src.eddie_floodresilience.flood_model.flooded_buildings import find_flooded_buildings, \
+from eddie.digitaltwin.utils import LogLevel, get_area_of_interest, setup_logging
+from eddie_floodresilience import config
+from eddie_floodresilience.flood_model.flooded_buildings import find_flooded_buildings, \
     store_flooded_buildings_in_database
-from src.eddie_floodresilience.flood_model.serve_model import add_model_output_to_geoserver
-from src.eddie_floodresilience.tables import BGFloodModelOutput
+from eddie_floodresilience.flood_model.serve_model import add_model_output_to_geoserver, convert_nc_to_gtiff
+from eddie_floodresilience.tables import FloodModelOutput
 
 log = logging.getLogger(__name__)
 
@@ -145,12 +145,12 @@ def store_model_output_metadata_to_db(
     int
         Returns the model id of the new flood_model produced
     """
-    # Create the 'bg_flood_model_output' table in the database if it doesn't exist
-    create_table(conn, BGFloodModelOutput)
+    # Create the 'flood_model_output' table in the database if it doesn't exist
+    create_table(conn, FloodModelOutput)
     # Get the metadata related to the BG Flood model output
     output_name, output_path, geometry = get_model_output_metadata(model_output_path, catchment_area)
     # Create a new query object representing the BG-Flood model output metadata
-    query = insert(BGFloodModelOutput).values(file_name=output_name, file_path=output_path, geometry=geometry)
+    query = insert(FloodModelOutput).values(file_name=output_name, file_path=output_path, geometry=geometry)
     # Execute the query to store the BG Flood model output metadata in the database while retrieving id
     result = conn.execute(query)
     model_id = result.inserted_primary_key[0]
@@ -181,16 +181,16 @@ def model_output_from_db_by_id(conn: Connection, model_id: int) -> pathlib.Path:
         Error raised if `bg_flood` table is not found or does not contain the `model_id`.
     """
     # Execute a query to get the model output record based on the 'flood_model_id' column
-    query = text("SELECT * FROM bg_flood_model_output WHERE unique_id=:flood_model_id").bindparams(
+    query = text("SELECT * FROM flood_model_output WHERE unique_id=:flood_model_id").bindparams(
         flood_model_id=model_id)
     # Check table exists before querying
-    bg_flood_table = "bg_flood_model_output"
+    bg_flood_table = "flood_model_output"
     if not check_table_exists(conn, bg_flood_table):
         raise FileNotFoundError(f"{bg_flood_table} table does not exist")
     row = conn.execute(query).mappings().fetchone()
     # If the row is empty then we could not find the model output
     if row is None:
-        raise FileNotFoundError(f"bg_flood_model_output table does not contain row with unique_id: {model_id}")
+        raise FileNotFoundError(f"flood_model_output table does not contain row with unique_id: {model_id}")
     # Extract the file path from the retrieved record
     latest_output_path = pathlib.Path(row["file_path"])
     # Extract the file path from the retrieved record
@@ -219,10 +219,10 @@ def model_extents_from_db_by_id(conn: Connection, model_id: int) -> gpd.GeoDataF
         Error raised if `bg_flood` table is not found or does not contain the `model_id`.
     """
     # Execute a query to get the model output record based on the 'flood_model_id' column
-    bg_flood_table = "bg_flood_model_output"
+    bg_flood_table = "flood_model_output"
     if not check_table_exists(conn, bg_flood_table):
         raise FileNotFoundError(f"{bg_flood_table} table does not exist")
-    query = text("SELECT geometry FROM bg_flood_model_output WHERE unique_id=:flood_model_id").bindparams(
+    query = text("SELECT geometry FROM flood_model_output WHERE unique_id=:flood_model_id").bindparams(
         flood_model_id=model_id)
     geometry = gpd.read_postgis(query, conn, geom_col='geometry')
     if len(geometry) == 0:
@@ -550,7 +550,7 @@ def main(
     engine = setup_environment.get_database()
     with engine.connect() as conn:
         # Get catchment area
-        catchment_area = get_catchment_area(selected_polygon_gdf, to_crs=2193)
+        catchment_area = get_area_of_interest(selected_polygon_gdf, to_crs=2193)
         # Get a new file path for saving the BG Flood model output with the current timestamp included in the filename
         model_output_path = get_new_model_output_path()
 
@@ -573,7 +573,10 @@ def main(
         add_crs_to_model_output(conn, model_id)
         # Find buildings that are flooded to a depth greater than or equal to 0.1m
         log.info("Analysing flooded buildings")
-        flooded_buildings = find_flooded_buildings(conn, catchment_area, model_output_path, flood_depth_threshold=0.1)
+        # find_flooded_buildings expects a single-band max depth GeoTIFF, so convert the BG-Flood netCDF output
+        max_depth_gtiff_path = convert_nc_to_gtiff(model_output_path)
+        flooded_buildings = find_flooded_buildings(conn, catchment_area, max_depth_gtiff_path,
+                                                   flood_depth_threshold=0.1)
         log.info("Analysed flooded buildings - adding flooded buildings to database")
         store_flooded_buildings_in_database(conn, flooded_buildings, model_id)
         # Add the model output to GeoServer for visualization
